@@ -1213,6 +1213,393 @@ window.__ModuleLoader__.load({
         return driver.glideTo(scroller, destination, 220);
       }
 
+      // #region Find in conversation
+
+      const FIND_HIGHLIGHT = 'vim-nav-find';
+      const FIND_CURRENT_HIGHLIGHT = 'vim-nav-find-current';
+      let findQuery = '';
+      let findRanges = [];
+      let findIndex = -1;
+      let findBar = null;
+      let findChip = null;
+      let findChipTimer = 0;
+
+      function supportsHighlights() {
+        return typeof CSS !== 'undefined' &&
+          CSS.highlights !== undefined &&
+          typeof Highlight === 'function';
+      }
+
+      // All matches: faint yellow. The current one: vivid red at 50 % alpha
+      // (text keeps the surrounding colour, so it stays readable in both
+      // themes) plus an underline, so it reads differently even on a busy
+      // background.
+      const FIND_STYLE_TEXT =
+        '::highlight(vim-nav-find){background-color:rgba(242,201,76,0.22);color:inherit;}' +
+        '::highlight(vim-nav-find-current){background-color:rgba(255,42,42,0.5);color:inherit;text-decoration:underline;}';
+
+      function installFindStyle() {
+        const existing = document.querySelector('style[data-vim-nav-find-style]');
+        if (existing !== null) {
+          // A client hot reload re-runs apply() while the document still holds
+          // the stylesheet appended by the previous build. Keep it in sync,
+          // otherwise the old colours stay painted no matter what the new code
+          // registers.
+          if (existing.textContent !== FIND_STYLE_TEXT) existing.textContent = FIND_STYLE_TEXT;
+          return;
+        }
+        const style = document.createElement('style');
+        style.setAttribute('data-vim-nav-find-style', '');
+        style.textContent = FIND_STYLE_TEXT;
+        (document.head || document.documentElement).appendChild(style);
+      }
+
+      /** Text nodes that carry readable transcript content, in document order. */
+      function transcriptTextNodes() {
+        const scroller = conversationScroller();
+        if (scroller === null) return [];
+        const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (node.nodeValue === null || node.nodeValue === '') return NodeFilter.FILTER_REJECT;
+            const parent = node.parentElement;
+            if (parent === null) return NodeFilter.FILTER_REJECT;
+            const tag = parent.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return NodeFilter.FILTER_REJECT;
+            // Keep this walk broad: the visibility filters run per match in
+            // collectFindRanges, which can fall back to the unfiltered list. A
+            // tree-level rejection here would make a whole transcript
+            // unsearchable if one ancestor happened to be marked hidden.
+            // The composer lives inside the conversation scroller, so a draft
+            // would otherwise be searchable but impossible to scroll to. The
+            // rejection happens here, not in the visibility filter, so the
+            // unfiltered fallback can never bring it back either.
+            if (parent.closest(
+              '[data-vim-nav], [data-composer-input], [data-composer-seat], ' +
+              '[data-session-panel], [data-session-panel-moving]',
+            ) !== null) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+        const nodes = [];
+        while (walker.nextNode() !== null) nodes.push(walker.currentNode);
+        return nodes;
+      }
+
+      function collectFindRanges(query) {
+        if (query === '') return [];
+        const needle = query.toLowerCase();
+        const ranges = [];
+        const blockCache = new Map();
+        const scroller = conversationScroller();
+
+        // A text node can be in the tree and still not be readable: the match
+        // may sit in collapsed content (no box) or in a sticky/fixed overlay
+        // whose box never moves with the transcript. Either way navigating to
+        // it would point at nothing and jump the page somewhere unrelated.
+        function blocksNavigation(range) {
+          let boxed = false;
+          for (const rect of range.getClientRects()) {
+            // Screen-reader-only clones are typically 1×1; real glyphs are not.
+            if (rect.width >= 2 && rect.height >= 2) {
+              boxed = true;
+              break;
+            }
+          }
+          if (!boxed) return true;
+          let element = range.startContainer.parentElement;
+          let depth = 0;
+          while (element !== null && element !== scroller && depth < 16) {
+            const cached = blockCache.get(element);
+            if (cached !== undefined) {
+              if (cached) return true;
+              element = element.parentElement;
+              depth += 1;
+              continue;
+            }
+            const style = window.getComputedStyle(element);
+            const blocked = style.position === 'fixed' || style.position === 'sticky' ||
+              style.display === 'none' || style.visibility === 'hidden' ||
+              element.hasAttribute('hidden') ||
+              element.getAttribute('aria-hidden') === 'true';
+            blockCache.set(element, blocked);
+            if (blocked) return true;
+            element = element.parentElement;
+            depth += 1;
+          }
+          return false;
+        }
+
+        for (const node of transcriptTextNodes()) {
+          const text = node.nodeValue;
+          if (text === null) continue;
+          const haystack = text.toLowerCase();
+          let from = 0;
+          for (;;) {
+            const at = haystack.indexOf(needle, from);
+            if (at < 0) break;
+            const range = document.createRange();
+            range.setStart(node, at);
+            range.setEnd(node, at + needle.length);
+            if (!blocksNavigation(range)) ranges.push(range);
+            from = at + Math.max(1, needle.length);
+          }
+        }
+        return ranges;
+      }
+
+      function paintFind() {
+        if (!supportsHighlights()) return;
+        installFindStyle();
+        if (findRanges.length === 0) {
+          CSS.highlights.delete(FIND_HIGHLIGHT);
+          CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+          return;
+        }
+        // Keep the current match out of the "all matches" highlight entirely:
+        // the two styles never stack, so the active hit reads differently no
+        // matter how the engine orders the registries.
+        const current = findIndex >= 0 && findIndex < findRanges.length ? findRanges[findIndex] : null;
+        const others = current === null ? findRanges : findRanges.filter((range) => range !== current);
+        if (others.length > 0) CSS.highlights.set(FIND_HIGHLIGHT, new Highlight(...others));
+        else CSS.highlights.delete(FIND_HIGHLIGHT);
+        if (current !== null) CSS.highlights.set(FIND_CURRENT_HIGHLIGHT, new Highlight(current));
+        else CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+      }
+
+      function revealFindMatch() {
+        const scroller = conversationScroller();
+        const range = findRanges[findIndex];
+        if (scroller === null || range === undefined) return;
+        const rect = range.getBoundingClientRect();
+        // A match inside collapsed or virtualized-away content has no box; it
+        // must not drag the viewport to the top.
+        if (rect.width < 1 && rect.height < 1) return;
+        const frame = scroller.getBoundingClientRect();
+        const height = scroller.clientHeight;
+        const top = rect.top - frame.top;
+        // A match already inside the comfortable band stays put. Re-centering
+        // on every press moved the page even when the hit was already visible,
+        // which read as random jumping.
+        if (top >= height * 0.08 && top + rect.height <= height * 0.88) return;
+        notifyReaderIntent(scroller);
+        driver.glideTo(scroller, scroller.scrollTop + top - Math.round(height * 0.35), 160);
+      }
+
+      function updateFindCounter() {
+        if (findBar === null) return;
+        findBar.counter.textContent = findQuery === ''
+          ? ''
+          : `${findIndex >= 0 ? findIndex + 1 : 0}/${findRanges.length}`;
+      }
+
+      /**
+       * After the bar is committed, a short-lived counter still confirms each
+       * n / N step: without it a jump to an already visible match looks like
+       * nothing happened.
+       */
+      function showFindChip() {
+        if (findBar !== null) return;
+        if (findQuery === '' || findRanges.length === 0 || findIndex < 0) return;
+        if (findChip === null) {
+          findChip = document.createElement('div');
+          findChip.setAttribute('data-vim-nav-find-chip', '');
+          findChip.style.cssText = [
+            'position:fixed',
+            'left:50%',
+            'bottom:18px',
+            'transform:translateX(-50%)',
+            'padding:3px 10px',
+            'border-radius:999px',
+            'border:1px solid var(--dsw-alias-border-l2)',
+            'background:var(--dsw-alias-bg-overlay)',
+            'color:var(--dsw-alias-label-primary)',
+            'font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+            'z-index:2147483000',
+            'pointer-events:none',
+            'transition:opacity 160ms ease',
+            'opacity:0',
+          ].join(';');
+          (document.body || document.documentElement).appendChild(findChip);
+        }
+        findChip.textContent = `${findIndex + 1}/${findRanges.length}`;
+        findChip.style.opacity = '1';
+        if (findChipTimer !== 0) window.clearTimeout(findChipTimer);
+        findChipTimer = window.setTimeout(() => {
+          findChipTimer = 0;
+          if (findChip !== null) findChip.style.opacity = '0';
+        }, 1600);
+      }
+
+      /** Recollect the current query and land on `findIndex`, clamped. */
+      function refreshFind() {
+        findRanges = collectFindRanges(findQuery);
+        if (findRanges.length === 0) {
+          findIndex = -1;
+          paintFind();
+          updateFindCounter();
+          return false;
+        }
+        if (findIndex < 0 || findIndex >= findRanges.length) findIndex = 0;
+        paintFind();
+        revealFindMatch();
+        updateFindCounter();
+        return true;
+      }
+
+      /** n / N: repeat the last query, cycling matches. */
+      function findStep(direction) {
+        if (findQuery === '') return false;
+        // Reuse the committed ranges unless the transcript re-rendered under
+        // them: recollecting on every press renumbers matches as virtualized
+        // content mounts, which makes consecutive n presses look like no-ops.
+        let stale = findRanges.length === 0;
+        for (const range of findRanges) {
+          if (!range.startContainer.isConnected) {
+            stale = true;
+            break;
+          }
+        }
+        if (stale) findRanges = collectFindRanges(findQuery);
+        const total = findRanges.length;
+        if (total === 0) {
+          findIndex = -1;
+          paintFind();
+          updateFindCounter();
+          showFindChip();
+          return true;
+        }
+        const base = findIndex >= 0 && findIndex < total ? findIndex : (direction > 0 ? -1 : 0);
+        findIndex = ((base + direction) % total + total) % total;
+        // The transcript is virtualized: a hit collected a moment ago can lose
+        // its box before the key arrives. Skip those instead of "navigating" to
+        // a candidate that is not on screen.
+        for (let attempt = 0; attempt < total; attempt += 1) {
+          const range = findRanges[findIndex];
+          if (range === undefined) break;
+          const rect = range.getBoundingClientRect();
+          if (rect.width >= 2 || rect.height >= 2) break;
+          findIndex = ((findIndex + direction) % total + total) % total;
+        }
+        paintFind();
+        revealFindMatch();
+        updateFindCounter();
+        showFindChip();
+        return true;
+      }
+
+      function closeFind() {
+        if (findBar === null) return;
+        findBar.bar.remove();
+        findBar = null;
+        if (findChip !== null) findChip.style.opacity = '0';
+        if (supportsHighlights()) {
+          CSS.highlights.delete(FIND_HIGHLIGHT);
+          CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+        }
+      }
+
+      /** Enter in the bar: keep the query and its highlight, only drop the input. */
+      function commitFind() {
+        if (findBar === null) return;
+        findBar.bar.remove();
+        findBar = null;
+        showFindChip();
+      }
+
+      function openFind() {
+        if (conversationScroller() === null) return false;
+        installFindStyle();
+        if (findBar !== null) {
+          findBar.input.focus();
+          findBar.input.select();
+          return true;
+        }
+        const bar = document.createElement('div');
+        bar.setAttribute('data-vim-nav-find', '');
+        bar.style.cssText = [
+          'position:fixed',
+          'left:50%',
+          'bottom:14px',
+          'transform:translateX(-50%)',
+          'display:flex',
+          'align-items:center',
+          'gap:8px',
+          'max-width:60vw',
+          'padding:4px 10px',
+          'border-radius:8px',
+          'border:1px solid var(--dsw-alias-border-l2)',
+          'background:var(--dsw-alias-bg-overlay)',
+          'color:var(--dsw-alias-label-primary)',
+          'font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+          'z-index:2147483000',
+          'box-shadow:0 4px 16px rgba(0,0,0,0.25)',
+        ].join(';');
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = findQuery;
+        input.placeholder = '/';
+        input.setAttribute('aria-label', 'Find in conversation');
+        input.spellcheck = false;
+        input.style.cssText =
+          'width:28ch;border:0;outline:0;background:transparent;color:inherit;font:inherit;';
+        const counter = document.createElement('span');
+        counter.style.cssText = 'opacity:.7;min-width:3ch;text-align:right;';
+        bar.appendChild(input);
+        bar.appendChild(counter);
+        (document.body || document.documentElement).appendChild(bar);
+        findBar = { bar, input, counter };
+
+        input.addEventListener('input', () => {
+          findQuery = input.value;
+          findIndex = 0;
+          refreshFind();
+        });
+        input.addEventListener('keydown', (event) => {
+          event.stopPropagation();
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            closeFind();
+            return;
+          }
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            // Enter commits the query and leaves the input: from then on n/N
+            // step through matches in Normal mode, and typing n no longer edits
+            // the search text.
+            commitFind();
+          }
+        });
+        input.focus();
+        input.select();
+        if (findQuery !== '') {
+          findIndex = 0;
+          refreshFind();
+        } else {
+          updateFindCounter();
+        }
+        return true;
+      }
+
+      /** Drop every Find surface. Runs when the plugin is disposed. */
+      function disposeFind() {
+        if (findChipTimer !== 0) window.clearTimeout(findChipTimer);
+        findChipTimer = 0;
+        if (findBar !== null) findBar.bar.remove();
+        findBar = null;
+        if (findChip !== null) findChip.remove();
+        findChip = null;
+        if (supportsHighlights()) {
+          CSS.highlights.delete(FIND_HIGHLIGHT);
+          CSS.highlights.delete(FIND_CURRENT_HIGHLIGHT);
+        }
+        const style = document.querySelector('style[data-vim-nav-find-style]');
+        if (style !== null) style.remove();
+      }
+
+      // #endregion
+
       function handleInsertKey(event) {
         const input = composerInput();
         if (input === null) {
@@ -1470,8 +1857,19 @@ window.__ModuleLoader__.load({
           case 'f':
             handled = startHints();
             break;
+          case '/':
+            handled = openFind();
+            break;
           case 'n':
-            handled = newSessionInCursorWorkspace();
+            // Upstream's new-session binding only ever fires with the
+            // workspace panel focused; the conversation panel returned false
+            // there, so find repetition can own `n` in that panel alone.
+            handled = store.get().panel === 'conversation'
+              ? findStep(1)
+              : newSessionInCursorWorkspace();
+            break;
+          case 'N':
+            handled = store.get().panel === 'conversation' ? findStep(-1) : false;
             break;
           case 'c': {
             if (store.get().panel === 'workspace') {
@@ -1597,6 +1995,7 @@ window.__ModuleLoader__.load({
       }
 
       function dispose() {
+        disposeFind();
         endHints();
         if (expansionTimer !== 0) window.clearTimeout(expansionTimer);
         expansionTimer = 0;

@@ -39,6 +39,10 @@ drops you into Insert unexpectedly.
 - **Vimium-style link hints** — `f` labels the visible conversation links; type a label to
   open the link. `Escape` cancels, `Backspace` edits the label prefix, and a key that no
   remaining label starts with exits hint mode.
+- **Find in the conversation** — `/` opens a find bar for the transcript. Typing searches
+  as you go, `Enter` commits the query and closes the bar, and `n`/`N` step forward /
+  backward through the matches. Matches are painted with the CSS Custom Highlight API, so
+  the transcript DOM is never mutated, and the current match is highlighted separately.
 - **Archive from the workspace list** — with the workspace panel focused and the cursor
   on a session, `c` then `x` invokes that row's archive action (the same button as the
   row UI). Running sessions go through the host's stop-and-archive confirmation. When
@@ -78,6 +82,8 @@ drops you into Insert unexpectedly.
 | `dd` | Normal | Clear the composer draft |
 | `c` `x` | Normal (workspace) | Archive the session under the cursor |
 | `n` | Normal (workspace) | New session in the workspace under the cursor |
+| `/` | Normal (conversation) | Find in the conversation transcript |
+| `n` / `N` | Normal (conversation) | Next / previous match of the last `/` query |
 | `Ctrl+J` | Any | Next top-level message in this conversation |
 | `Ctrl+K` | Any | Previous top-level message in this conversation |
 | `gg` | Normal | Conversation top |
@@ -91,6 +97,24 @@ drops you into Insert unexpectedly.
 
 `Ctrl+J`/`Ctrl+K` target top-level `user` and `assistant-step` rows. Tool calls, process
 rows, and turn tails are skipped. At the first/last message the jump stops.
+
+### Find in conversation
+
+`/` opens a small bar at the bottom of the window and searches the conversation
+transcript as you type. `Enter` keeps the query and its highlight but drops the input, so
+`n`/`N` reach Normal mode instead of being typed into the search box. `Escape` closes the
+bar and clears the highlight; the query stays, so `n`/`N` still work afterwards.
+
+Matches are painted with the CSS Custom Highlight API, so the transcript DOM is never
+touched. The current match never joins the highlight set of the other matches — it gets
+its own (vivid red at 50 % alpha, underlined) so the active hit stays readable on both
+themes. A short counter confirms each `n`/`N` step after the bar is closed.
+
+`n` is the same key the workspace panel uses for a new session: the focused panel
+decides. With the workspace panel focused, `n` still starts a session exactly as before.
+
+Only the loaded transcript is searchable. At the top of the conversation, `kk` loads one
+older page, which then becomes searchable too.
 
 ### Built-in Browser page
 
@@ -182,6 +206,7 @@ Edit `client.js`, then reinstall/reload the bundle in the profile. The UI is ren
 - `h`/`l` 切换工作区/对话焦点，`i` 进入输入框，`jk` 退出编辑，`dd` 清空草稿
 - `Ctrl+J`/`Ctrl+K` 跳当前会话的下一条/上一条消息，`gg`/`G` 到会话顶部/底部
 - `f` 显示当前可见对话链接的提示字母，输入字母即可打开；输入不成提示的键会退出提示模式，Esc 取消
+- 对话里按 `/` 搜索当前会话：边打边搜，`Enter` 提交并收起输入框，`n`/`N` 上下跳命中；命中用 CSS Custom Highlight 绘制、不改 DOM；`n` 在工作区面板仍是新建会话，由焦点所在面板决定
 - 工作区面板按 `n` 在光标所在工作区新建会话：会话行取它所属工作区，工作区行取该 id，溢出（展开其余会话）行取该组工作区；无光标时回退到宿主当前/最近工作区；宿主打开新会话后，Vim 光标会移到新会话行（按宿主选中行/当前会话 id 解析），后续 j/k/cx 作用于新会话
 - 鼠标点选工作区/会话行时，Vim 光标同步到该行；列表内的键盘聚焦同样同步
 - 工作区光标会经过 `展开其余 N 个会话` 行；`j`/`k` 移过去，`Space`/`Enter` 展开下一批（全部展开后该行显示 `收起`）

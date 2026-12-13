@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `/` finds in the conversation transcript: type to search, `Enter` commits the query
+  and closes the bar, `n`/`N` step through the matches. Matches use the CSS Custom
+  Highlight API, so the DOM is never mutated, and the current match is highlighted
+  separately from the rest. `n` keeps its workspace-panel new-session binding: the
+  focused panel decides.
+
 ## 1.5.1 — 2026-11-25
 
 - After `n` creates/opens a session, the Vim cursor now follows the new session row:
